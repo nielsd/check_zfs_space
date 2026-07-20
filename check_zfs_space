@@ -1,0 +1,89 @@
+#!/bin/bash
+# =============================================================================
+# check_zfs_space - Nagios Plugin for ZFS Pool and zvol monitoring
+# =============================================================================
+
+POOL="tank"
+WARN_POOL=75
+CRIT_POOL=85
+WARN_ZVOL=80
+CRIT_ZVOL=40
+
+usage() {
+    cat <<EOF
+Usage: $0 -p <pool> -w <warn%> -c <crit%> [-W <zvol_warn_gb>] [-C <zvol_crit_gb>]
+
+Options:
+  -p <pool>      ZFS Pool name (default: tank)
+  -w <percent>   Pool warning threshold % (default: 75)
+  -c <percent>   Pool critical threshold % (default: 85)
+  -W <GB>        zvol warning if free < X GB (default: 80)
+  -C <GB>        zvol critical if free < X GB (default: 40)
+  -h             Show help
+EOF
+    exit 0
+}
+
+while getopts ":p:w:c:W:C:h" opt; do
+  case $opt in
+    p) POOL="$OPTARG" ;;
+    w) WARN_POOL="$OPTARG" ;;
+    c) CRIT_POOL="$OPTARG" ;;
+    W) WARN_ZVOL="$OPTARG" ;;
+    C) CRIT_ZVOL="$OPTARG" ;;
+    h) usage ;;
+    *) echo "Unknown option. Use -h."; exit 3 ;;
+  esac
+done
+
+STATE_OK=0
+STATE_WARNING=1
+STATE_CRITICAL=2
+STATE_UNKNOWN=3
+
+if ! zpool list "$POOL" &>/dev/null; then
+    echo "UNKNOWN: Pool '$POOL' not found"
+    exit $STATE_UNKNOWN
+fi
+
+POOL_CAP=$(zpool list -H -o cap "$POOL" | tr -d '%')
+FREE_HUMAN=$(zpool list -H -o free "$POOL")
+
+PROBLEMS=()
+PERFDATA="pool_${POOL}_used=${POOL_CAP}%;${WARN_POOL};${CRIT_POOL} "
+
+while read -r NAME AVAIL_BYTES; do
+    [[ "$NAME" == "$POOL" || -z "$AVAIL_BYTES" ]] && continue
+
+    AVAIL_GB=$(( AVAIL_BYTES / 1073741824 ))
+
+    if [ "$AVAIL_GB" -le "$CRIT_ZVOL" ]; then
+        PROBLEMS+=("CRIT:$NAME(${AVAIL_GB}GB)")
+    elif [ "$AVAIL_GB" -le "$WARN_ZVOL" ]; then
+        PROBLEMS+=("WARN:$NAME(${AVAIL_GB}GB)")
+    fi
+done < <(zfs list -r -Hpo name,avail -t volume,filesystem "$POOL" 2>/dev/null)
+
+# Status
+if [ "$POOL_CAP" -ge "$CRIT_POOL" ]; then
+    STATUS="CRITICAL"
+    EXIT=$STATE_CRITICAL
+elif [ "$POOL_CAP" -ge "$WARN_POOL" ] || [ ${#PROBLEMS[@]} -gt 0 ]; then
+    STATUS="WARNING"
+    EXIT=$STATE_WARNING
+else
+    STATUS="OK"
+    EXIT=$STATE_OK
+fi
+
+echo -n "$STATUS: Pool $POOL ${POOL_CAP}% used (${FREE_HUMAN} free)"
+
+if [ ${#PROBLEMS[@]} -gt 0 ]; then
+    echo -n " | Affected zvols: "
+    echo "${PROBLEMS[*]}" | tr ' ' ', '
+else
+    echo -n " | All zvols OK"
+fi
+
+echo " | $PERFDATA"
+exit $EXIT
